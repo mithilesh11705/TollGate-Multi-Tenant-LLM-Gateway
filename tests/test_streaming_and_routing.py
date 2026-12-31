@@ -246,3 +246,64 @@ async def test_provider_b_translation_e2e(
 
         await gw_state.router._adapters[1]._client.aclose()
     _ = json.dumps({"ok": True})
+
+
+async def test_backpressure_overload_returns_503(pg_pool: asyncpg.Pool) -> None:
+    """When replica capacity is saturated, excess requests fail fast with 503 + Retry-After."""
+    from gateway.config import Settings
+    from gateway.main import create_app
+    from mock_provider.app import app as mock_app
+
+    tid = await create_tenant(pg_pool, "bp-tenant", 1000, 1_000_000, 10_000_000)
+    _, _, api_key = await issue_api_key(pg_pool, PEPPER, tid)
+
+    settings = Settings(
+        postgres_dsn=POSTGRES_DSN,
+        redis_url=REDIS_URL,
+        api_key_pepper=PEPPER,
+        provider_a_url="http://mock",
+        provider_b_url="http://mock",
+        max_inflight_per_replica=1,
+        backpressure_wait_seconds=0.05,
+        enable_recovery_loop=False,
+    )
+    gw_app = create_app(settings_override=settings)
+    async with gw_app.router.lifespan_context(gw_app):
+        gw_state = gw_app.state.gw
+        await gw_state.http_client.aclose()
+        gw_state.http_client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=mock_app), base_url="http://mock"
+        )
+        for adapter in gw_state.router._adapters:
+            adapter._client = gw_state.http_client
+            adapter._base_url = "http://mock"
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=gw_app), base_url="http://gateway"
+        ) as client:
+            r1_task = asyncio.create_task(
+                client.post(
+                    "/v1/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "X-Mock-First-Token-Delay-Ms": "300",
+                    },
+                    json={
+                        "model": "gpt-4o-mini",
+                        "messages": [{"role": "user", "content": "slow"}],
+                    },
+                )
+            )
+            await asyncio.sleep(0.05)
+            r2 = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json={"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "fast"}]},
+            )
+            r1 = await r1_task
+
+        assert r1.status_code == 200
+        assert r2.status_code == 503
+        assert "Retry-After" in r2.headers
+        assert r2.json()["error"]["code"] == "service_unavailable"
+

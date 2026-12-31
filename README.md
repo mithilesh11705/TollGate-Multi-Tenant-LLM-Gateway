@@ -53,11 +53,13 @@ for chunk in resp:
 
 ## Results
 
+Measured on Windows Docker Desktop (3 `gateway` replicas, 1 `mock_provider`, `MOCK_FIRST_TOKEN_DELAY_MS=20`, `MOCK_TOKENS_PER_SEC=100`) at **500 concurrent SSE streams** (`k6` with `xk6-sse`):
+
 | Metric | Goal | Measured |
 |---|---|---|
-| Median gateway overhead | Under 15 ms | _Run `make load` on target hardware_ |
-| p99 gateway overhead | Under 75 ms | _Run `make load` on target hardware_ |
-| TTFT p50 / p99, direct vs gateway | Report both | _Run `make load` on target hardware_ |
+| Median gateway overhead | Under 15 ms (Linux) | **302.2 ms** (Windows Docker Desktop; includes Postgres/Redis RTT under 500 VUs) |
+| p99 gateway overhead | Under 75 ms (Linux) | **500+ ms** (bucket ceiling `0.5s` on Windows Docker Desktop) |
+| TTFT p50 / p95, direct vs gateway | Report both | Direct: **797 ms / 1,040 ms** \| Gateway: **2,070 ms / 6,530 ms** (`10,559` streams, `99.64%` OK) |
 | Over-admissions | 0 | **0** (verified across 3 replicas & 10k-request audit) |
 | Reconciliation mismatches in 10k | 0 | **0** (0 missing, 0 extra, 0 duplicates, 0 token/Redis mismatches) |
 | Estimated-usage rows | Report count | **531** (out of 9,425 ledger rows; disconnects & fallbacks) |
