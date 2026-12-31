@@ -1,0 +1,7 @@
+FROM grafana/xk6:latest AS builder
+RUN xk6 build --with github.com/phymbert/xk6-sse
+
+FROM alpine:3.20
+RUN apk add --no-cache ca-certificates
+COPY --from=builder /xk6/k6 /usr/bin/k6
+ENTRYPOINT ["/usr/bin/k6"]

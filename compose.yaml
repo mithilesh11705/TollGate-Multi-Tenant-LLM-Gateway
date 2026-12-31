@@ -1,0 +1,133 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-tokengate}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tokengate}
+      POSTGRES_DB: ${POSTGRES_DB:-tokengate}
+    ports:
+      - "${POSTGRES_HOST_PORT:-5432}:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tokengate} -d ${POSTGRES_DB:-tokengate}"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "${REDIS_HOST_PORT:-6379}:6379"
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  mock_provider:
+    build:
+      context: .
+      dockerfile: Dockerfile.mock
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      MOCK_FIRST_TOKEN_DELAY_MS: ${MOCK_FIRST_TOKEN_DELAY_MS:-20}
+      MOCK_TOKENS_PER_SEC: ${MOCK_TOKENS_PER_SEC:-100}
+      MOCK_ERROR_RATE: ${MOCK_ERROR_RATE:-0.0}
+      MOCK_DROP_MID_STREAM_RATE: ${MOCK_DROP_MID_STREAM_RATE:-0.0}
+      MOCK_USAGE_LOG_PATH: /var/log/mock/usage.jsonl
+    ports:
+      - "8001:8001"
+    volumes:
+      - mock_logs:/var/log/mock
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8001/healthz')\""]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile.gateway
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      POSTGRES_DSN: ${POSTGRES_DSN:-postgresql://tokengate:tokengate@postgres:5432/tokengate}
+      ALEMBIC_DSN: ${ALEMBIC_DSN:-postgresql+psycopg://tokengate:tokengate@postgres:5432/tokengate}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile.gateway
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      POSTGRES_DSN: ${POSTGRES_DSN:-postgresql://tokengate:tokengate@postgres:5432/tokengate}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      API_KEY_PEPPER: ${API_KEY_PEPPER:-dev-pepper-replace-with-32-byte-random-hex}
+      PROVIDER_A_URL: ${PROVIDER_A_URL:-http://mock_provider:8001}
+      PROVIDER_B_URL: ${PROVIDER_B_URL:-http://mock_provider:8001}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mock_provider:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/readyz')\""]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  nginx:
+    image: nginx:1.27-alpine
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./deploy/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      gateway:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    depends_on:
+      - gateway
+
+  k6:
+    build:
+      context: .
+      dockerfile: Dockerfile.k6
+    profiles: ["load"]
+    volumes:
+      - ./load:/scripts:ro
+    depends_on:
+      nginx:
+        condition: service_healthy
+
+volumes:
+  pg_data:
+  mock_logs:
